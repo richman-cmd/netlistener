@@ -32,11 +32,17 @@ SECS = 6.0
 CHUNK = b"x" * 65536
 
 
-def stream_rate(port, secs=SECS):
-    """127.0.0.1:port üzerinden secs saniye veri gönderir; son (secs-2) saniyenin hızı (Mbps)."""
+def listener():
+    """Windows'un seçtiği boş bir portta dinleyen soket (sabit port ayrılmış olabilir)."""
     srv = socket.socket()
-    srv.bind(("127.0.0.1", port))
+    srv.bind(("127.0.0.1", 0))
     srv.listen(1)
+    return srv, srv.getsockname()[1]
+
+
+def stream_rate(srv, secs=SECS):
+    """srv'ye secs saniye veri gönderir; son (secs-2) saniyenin hızı (Mbps)."""
+    port = srv.getsockname()[1]
     received = []
 
     def server():
@@ -68,7 +74,8 @@ def stream_rate(port, secs=SECS):
     return (pts[-1][1] - pts[0][1]) * 8 / (pts[-1][0] - pts[0][0]) / 1e6
 
 
-def with_shaper(port, limit_bits):
+def with_shaper(limit_bits):
+    srv, port = listener()
     cm = nl.ConnectionMap()
     sh = nl.Shaper(cm)
     sh.save = lambda: None
@@ -91,7 +98,7 @@ def with_shaper(port, limit_bits):
     if sh.error or not sh.handle:
         raise SystemExit(f"WinDivert açılamadı: {sh.error}")
     try:
-        return stream_rate(port), sh.dropped
+        return stream_rate(srv), sh.dropped
     finally:
         stop.set()
         sh.stop()
@@ -103,15 +110,15 @@ def main():
     if nl.pydivert is None:
         sys.exit("pydivert yüklü değil")
     ok = True
-    raw = stream_rate(47001)
+    raw = stream_rate(listener()[0])
     print(f"1) Sınırlayıcı kapalı (ham loopback):           {raw:9.1f} Mbps")
-    cap, dropped = with_shaper(47002, None)
+    cap, dropped = with_shaper(None)
     print(f"2) Sınırlayıcıdan geçerek, sınırsız (kapasite): {cap:9.1f} Mbps  (düşen paket {dropped})")
     if cap < 150:
         print("   HATA: sınırlayıcı 150 Mbps'yi bile taşıyamıyor")
         ok = False
-    for i, mbps in enumerate((100, 50, 10)):
-        got, dropped = with_shaper(47003 + i, mbps * 1_000_000)
+    for mbps in (100, 50, 10):
+        got, dropped = with_shaper(mbps * 1_000_000)
         err = (got - mbps) / mbps * 100
         good = abs(err) <= 10
         ok = ok and good
