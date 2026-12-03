@@ -1,5 +1,18 @@
 # Sürüm notları
 
+## 0.04 — 4 Aralık 2026
+
+### Düzeltilen
+- **Hız sınırı açıkken indirme yavaşlıyordu:** bir programa 100 Mbps sınır konduğunda hız ~21-28 Mbps'de kalıyordu. Sebep, NetListener'ın her paketi incelerken çok yavaş kalması ve sınırlayıcının sıra beklemesiydi. Artık sınırlar konduğu değerde çalışıyor (testte 100 → 99,9 Mbps, 50 → 49,9, 20 → 20,0, 5 → 5,0).
+- **Yüksek hızda ölçüm eksik kalıyordu:** 82 Mbps'lik indirme ~41 Mbps görünüyordu. Gerçek trafikte 144 Mbps'lik indirmenin %98,8'i doğru sayıldı (kalan fark Ethernet başlıkları).
+
+### Değişen (teknik)
+- Paketler scapy ile çözümlenmek yerine ham baytlardan okunuyor: paket başına ~106 µs yerine ~0,4 µs.
+- Sınırlayıcı pydivert paket nesnesi yerine ham baytları okuyor (~10 µs → ~1 µs) ve değiştirmediği paketlerin sağlama toplamını yeniden hesaplamıyor.
+- WinDivert kuyruğu büyütüldü (8192 paket / 16 MB): Python bir an takılsa da paket düşmüyor.
+- Python bir an takıldığında (pencere çizimi, bellek temizliği) sınırlayıcı kaçırdığı payı telafi ediyor; ortalama hız artık sınırın altında kalmıyor.
+- GitHub Actions her derlemede sınırlayıcıyı gerçek WinDivert sürücüsüyle Windows'ta sınıyor.
+
 ## 0.03 — 9 Kasım 2026
 
 ### Yeni

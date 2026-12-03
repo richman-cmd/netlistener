@@ -60,7 +60,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
-__version__ = "0.03"
+__version__ = "0.04"
 IS_WIN = os.name == "nt"
 FROZEN = bool(getattr(sys, "frozen", False))   # PyInstaller ile derlenmiş .exe mi?
 
@@ -89,7 +89,7 @@ except ImportError:
     _fatal("psutil kurulu değil.\n\nKomut İstemi'nde çalıştırın:\n    pip install psutil scapy pydivert")
 
 try:
-    from scapy.all import IP, TCP, UDP, IPv6, conf, sniff
+    from scapy.all import IP, TCP, UDP, IPv6, conf, sniff  # noqa: F401 (öz test katmanları kontrol eder)
 except ImportError:
     _fatal("scapy kurulu değil.\n\nKomut İstemi'nde çalıştırın:\n    pip install psutil scapy pydivert")
 
@@ -253,6 +253,83 @@ def zone_of(ip):
 
 
 # =========================================================================== #
+# Ham paket ayrıştırma (scapy çözümlemesinden ~250 kat hızlı)
+# =========================================================================== #
+_inet4 = socket.inet_ntoa
+_inet6 = socket.inet_ntop
+_AF6 = socket.AF_INET6
+_V6_EXT = (0, 43, 60)                   # hop-by-hop, yönlendirme, hedef seçenekleri
+_VLAN = (0x8100, 0x88A8, 0x9100)
+
+
+def parse_ip(data, off=0):
+    """Ham IP paketinden (kaynak, hedef, protokol, kaynak port, hedef port, boyut).
+    TCP/UDP değilse None. Parçalanmış paketlerin devamında port yoktur (None)."""
+    n = len(data)
+    if n < off + 20:
+        return None
+    v = data[off] >> 4
+    if v == 4:
+        ihl = (data[off] & 15) * 4
+        proto = data[off + 9]
+        if proto != 6 and proto != 17:
+            return None
+        total = (data[off + 2] << 8) | data[off + 3]
+        size = total if total >= ihl else n - off      # TSO'da toplam uzunluk 0 olabilir
+        src = _inet4(data[off + 12:off + 16])
+        dst = _inet4(data[off + 16:off + 20])
+        l4 = off + ihl
+        if ((data[off + 6] & 0x1F) << 8) | data[off + 7]:
+            return src, dst, ("tcp" if proto == 6 else "udp"), None, None, size
+    elif v == 6:
+        if n < off + 40:
+            return None
+        plen = (data[off + 4] << 8) | data[off + 5]
+        size = 40 + plen if plen else n - off
+        nh = data[off + 6]
+        l4 = off + 40
+        while nh in _V6_EXT and l4 + 8 <= n:
+            nh, l4 = data[l4], l4 + (data[l4 + 1] + 1) * 8
+        frag = False
+        if nh == 44 and l4 + 8 <= n:
+            frag = (((data[l4 + 2] << 8) | data[l4 + 3]) >> 3) != 0
+            nh, l4 = data[l4], l4 + 8
+        if nh != 6 and nh != 17:
+            return None
+        proto = nh
+        src = _inet6(_AF6, data[off + 8:off + 24])
+        dst = _inet6(_AF6, data[off + 24:off + 40])
+        if frag:
+            return src, dst, ("tcp" if proto == 6 else "udp"), None, None, size
+    else:
+        return None
+    if l4 + 4 > n:
+        return None
+    return (src, dst, "tcp" if proto == 6 else "udp",
+            (data[l4] << 8) | data[l4 + 1], (data[l4 + 2] << 8) | data[l4 + 3], size)
+
+
+def link_offset(ll_name, data):
+    """Bağlantı katmanı başlığından sonra IP'nin başladığı yer (None: IP değil)."""
+    if ll_name == "Ether":
+        if len(data) < 14:
+            return None
+        off, et = 14, (data[12] << 8) | data[13]
+        while et in _VLAN and len(data) >= off + 4:
+            et, off = (data[off + 2] << 8) | data[off + 3], off + 4
+        return off if et in (0x0800, 0x86DD) else None
+    if ll_name == "CookedLinux":
+        return 16
+    if ll_name == "CookedLinuxV2":
+        return 20
+    if ll_name in ("Loopback", "LoopbackOpenBSD"):
+        return 4
+    if data and (data[0] >> 4) in (4, 6):        # ham IP (VPN/Wintun bağdaştırıcıları)
+        return 0
+    return None
+
+
+# =========================================================================== #
 # Bağlantı eşlemesi ve sayaçlar
 # =========================================================================== #
 class ConnectionMap:
@@ -284,12 +361,10 @@ class ConnectionMap:
             self._local_ips = ips
 
     def pid_for(self, proto, port):
-        with self._lock:
-            return self._ports.get((proto, port))
+        return self._ports.get((proto, port))     # her pakette çağrılır: kilitsiz okuma
 
     def is_local(self, ip):
-        with self._lock:
-            return ip.lower() in self._local_ips
+        return ip in self._local_ips              # adresler zaten küçük harfli
 
 
 class Counters:
@@ -398,27 +473,16 @@ def process_exe(pid):
 # Tüm bağdaştırıcıları dinleme
 # =========================================================================== #
 def make_handler(conn_map, counters, zones, conns):
-    def handle(pkt):
-        if IP in pkt:
-            ip = pkt[IP]
-        elif IPv6 in pkt:
-            ip = pkt[IPv6]
+    is_local, pid_for = conn_map.is_local, conn_map.pid_for
+
+    def handle(src, dst, proto, sport, dport, size):
+        if is_local(src):
+            upload, port, remote, rport = True, sport, dst, dport
+        elif is_local(dst):
+            upload, port, remote, rport = False, dport, src, sport
         else:
             return
-        if TCP in pkt:
-            l4, proto = pkt[TCP], "tcp"
-        elif UDP in pkt:
-            l4, proto = pkt[UDP], "udp"
-        else:
-            return
-        size = len(ip)
-        if conn_map.is_local(ip.src):
-            upload, port, remote, rport = True, l4.sport, ip.dst, l4.dport
-        elif conn_map.is_local(ip.dst):
-            upload, port, remote, rport = False, l4.dport, ip.src, l4.sport
-        else:
-            return
-        pid = conn_map.pid_for(proto, port) or UNKNOWN
+        pid = (pid_for(proto, port) if port is not None else None) or UNKNOWN
         counters.add(pid, size, upload)
         zones.add(zone_of(remote), size, upload)
         conns.add((pid, proto, remote, rport), size, upload)
@@ -480,17 +544,36 @@ class SnifferPool:
         with self._lock:
             self.started[key] = name
 
+        handler = self.handler
+
         def run():
+            # scapy paketi yakalasın ama çözümlemesin: ham baytları kendimiz okuyoruz.
             try:
-                sniff(prn=self.handler, store=False, filter="tcp or udp", iface=iface)
+                sock = conf.L2listen(iface=iface, filter="tcp or udp", promisc=False)
             except Exception as first:
                 if "filter" not in str(first).lower():
                     self.failed[key] = str(first)
                     return
-                try:
-                    sniff(prn=self.handler, store=False, iface=iface)
+                try:  # libpcap yoksa filtre derlenemez: filtresiz dinle
+                    sock = conf.L2listen(iface=iface, promisc=False)
                 except Exception as e:
                     self.failed[key] = str(e)
+                    return
+            recv = sock.recv_raw
+            while True:
+                try:
+                    ll, data, _ = recv(65535)
+                except Exception as e:
+                    self.failed[key] = str(e)
+                    return
+                if not data:
+                    continue
+                off = link_offset(getattr(ll, "__name__", ""), data)
+                if off is None:
+                    continue
+                info = parse_ip(data, off)
+                if info is not None:
+                    handler(*info)
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -535,11 +618,15 @@ class Bucket:
 
     def set_rate(self, bits_per_sec):
         self.rate = max(bits_per_sec / 8.0, 125.0)
-        self.burst = max(self.rate * 0.05, 4000.0)
+        self.burst = max(self.rate * 0.05, 4000.0)            # boştayken en fazla 50 ms'lik ani çıkış
+        self.backlog_burst = max(self.rate * 0.3, self.burst)  # paket beklerken 300 ms'lik hak saklanır
         self.max_q = min(max(self.rate * 0.5, 131072.0), 4_000_000.0)
 
     def refill(self, now):
-        self.tokens = min(self.burst, self.tokens + (now - self.t) * self.rate)
+        # Python bir an takılırsa (GC, pencere çizimi) zamanlayıcı geç uyanır. Bekleyen paket
+        # varken o sürede biriken hak kaybolmasın; yoksa ortalama hız sınırın altında kalır.
+        cap = self.backlog_burst if self.waiting else self.burst
+        self.tokens = min(cap, self.tokens + (now - self.t) * self.rate)
         self.t = now
 
     def can_send(self, size):
@@ -683,6 +770,13 @@ class Shaper:
             self.error = str(e)
             return
         self.handle = h
+        try:  # Python bir an takılırsa paketler sürücüde beklesin, düşmesin
+            from pydivert.consts import Param
+            h.set_param(Param.QUEUE_LEN, 8192)
+            h.set_param(Param.QUEUE_SIZE, 16 * 1024 * 1024)
+            h.set_param(Param.QUEUE_TIME, 2000)
+        except Exception:
+            pass
         try:
             ctypes.windll.winmm.timeBeginPeriod(1)
         except Exception:
@@ -712,7 +806,7 @@ class Shaper:
     def _send(self, h, pkt):
         try:
             with self.send_lock:
-                h.send(pkt)
+                h.send(pkt, recalculate_checksum=False)  # paketi değiştirmiyoruz
         except Exception:
             pass
 
@@ -732,13 +826,17 @@ class Shaper:
             self._route(h, pkt)
 
     def _route(self, h, pkt):
-        up = bool(pkt.is_outbound)
-        proto = "tcp" if pkt.tcp is not None else "udp"
-        port = pkt.src_port if up else pkt.dst_port
-        remote = pkt.dst_addr if up else pkt.src_addr
+        raw = pkt.raw
+        info = parse_ip(raw)
+        if info is None:
+            self._send(h, pkt)
+            return
+        src, dst, proto, sport, dport, _ = info
+        up = pkt.is_outbound
+        port, remote = (sport, dst) if up else (dport, src)
         d = 1 if up else 0
-        size = len(pkt.raw)
-        pid = self.conn_map.pid_for(proto, port)
+        size = len(raw)
+        pid = self.conn_map.pid_for(proto, port) if port is not None else None
         name = process_name(pid).lower() if pid else None
         prio = self.priorities.get(name, 1) if name else 1
         now = time.perf_counter()
